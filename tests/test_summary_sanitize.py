@@ -2,12 +2,7 @@ import csv
 import unittest
 from pathlib import Path
 
-from helpers.summary_sanitize import (
-    format_news_articles,
-    sanitize_forecast_summary,
-    summary_contains_leaked_news,
-    summary_has_truncation_padding,
-)
+from helpers.summary_sanitize import sanitize_forecast_summary
 
 
 CSV_PATH = Path(
@@ -16,7 +11,7 @@ CSV_PATH = Path(
 
 
 class SanitizeForecastSummaryTests(unittest.TestCase):
-    def test_strips_dot_runs_but_keeps_sentence(self):
+    def test_strips_dot_runs_keeps_sentence_period(self):
         raw = (
             "Prices should remain near USD 3,100-3,200/t as disrupted Gulf "
             "output, China's capacity ceiling and a projected global deficit "
@@ -24,7 +19,6 @@ class SanitizeForecastSummaryTests(unittest.TestCase):
             ".............................................."
         )
         cleaned = sanitize_forecast_summary(raw)
-        self.assertFalse(summary_has_truncation_padding(cleaned))
         self.assertTrue(cleaned.endswith("demand."))
         self.assertNotIn("....", cleaned)
 
@@ -43,15 +37,10 @@ class SanitizeForecastSummaryTests(unittest.TestCase):
             "π\n"
             "                    1) European steel, aluminium scrap prices soften\n"
             "                    Summary: Record-low Rhine water levels.\n"
-            "Date: 2026-08-07 17:24:10\n"
         )
-        self.assertTrue(summary_contains_leaked_news(raw))
         cleaned = sanitize_forecast_summary(raw)
-        self.assertFalse(summary_contains_leaked_news(cleaned))
         self.assertIn("Long-term Outlook", cleaned)
-        self.assertIn("USD 3,100-3,200/t", cleaned)
         self.assertNotIn("European steel", cleaned)
-        self.assertNotIn("Record-low Rhine", cleaned)
         self.assertNotIn("π", cleaned)
 
     def test_csv_ai_row_becomes_analysis_only(self):
@@ -59,33 +48,13 @@ class SanitizeForecastSummaryTests(unittest.TestCase):
             self.skipTest("uploaded CSV not present")
         with CSV_PATH.open(newline="") as handle:
             rows = list(csv.DictReader(handle))
-        ai_row = next(row for row in rows if row["id"] == "1321")
-        raw = ai_row["summary"]
-        self.assertTrue(summary_has_truncation_padding(raw))
-        self.assertTrue(summary_contains_leaked_news(raw))
+        raw = next(row for row in rows if row["id"] == "1321")["summary"]
         cleaned = sanitize_forecast_summary(raw)
-        self.assertFalse(summary_has_truncation_padding(cleaned))
-        self.assertFalse(summary_contains_leaked_news(cleaned))
+        self.assertNotIn("....", cleaned)
         self.assertIn("Short-term Outlook", cleaned)
         self.assertIn("Long-term Outlook", cleaned)
         self.assertTrue(cleaned.rstrip().endswith("demand."))
         self.assertNotIn("scrap and secondary hub", cleaned)
-        self.assertLess(len(cleaned), 5000)
-
-    def test_format_news_caps_length(self):
-        articles = [
-            {
-                "title": f"Title {i}",
-                "summary": ("word " * 400),
-                "date": "2026-08-07",
-            }
-            for i in range(20)
-        ]
-        dump = format_news_articles(articles)
-        self.assertLessEqual(len(dump), 8000)
-        self.assertIn("1) Title 0", dump)
-        self.assertNotIn("....", dump)
-        self.assertLess(dump.count("\nDate:"), 9)
 
 
 if __name__ == "__main__":

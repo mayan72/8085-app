@@ -1,30 +1,45 @@
 """
-Sanitize AI forecast summaries.
+Minimal sanitizer for AI forecast `summary` text.
 
-The extra dots in the API `summary` field are stored in the database. They are
-not added by the serializer. They appear when the summary model run is cut
-short (output token budget exhausted) and the model pads with `....`.
+What was observed in stored summary (not invented):
+- Long-term Outlook ends with a long run of periods (....)
+- Then a π block and numbered news (`1) title` + `Summary:`) matching
+  the news dump built in ai_summary_prompt_inputs
+- That full string is what the API returns from obj.summary
 
-That truncated text is then loaded as <<BASE_ANALYSIS>> on the next 4-hour
-job. The prompt says to keep unchanged bullets verbatim, so the dots and any
-leaked news dump are copied forward and grow.
+Those dots are not added by the serializer. They are in the DB value.
+Do not change OpenAI calls, prompts, news fetch, or forecast math.
 
-This module:
-- strips truncation padding (runs of 4+ dots)
-- cuts leaked news dumps (numbered `1) title` + `Summary:` blocks, `π` news)
-- is safe to use on save, on the next prompt input, and on API read
+Apply only these three call sites (import once per file):
+
+    from helpers.summary_sanitize import sanitize_forecast_summary
+
+1) generate_ai_sense — after reading base_articles, before prompt replace
+   Why: next run currently feeds the previous summary as <<BASE_ANALYSIS>>.
+        If that value already has dots/news, the model is told to keep it.
+
+    base_articles = sanitize_forecast_summary(inputs.get("base_articles") or "")
+
+2) generate_ai_sense — after summary = response.output_text, before return
+   Why: stop writing a truncated/news-leaked string into load_cp_ai_forecast.summary
+
+    summary = sanitize_forecast_summary(response.output_text)
+
+3) LoadCPAIForecastSerializer.get_summary AND get_summary_with_html_tags
+   — after the existing # / ## / ### replace, before return / transform_commentary
+   Why: rows already in DB stay dirty until the next job overwrite.
+        This only changes the API payload, not the stored value, until (2) runs.
+
+    summary = sanitize_forecast_summary(summary)
 """
 
-from __future__ import annotations
-
 import re
-from typing import Optional
 
 
-# Normal ellipsis is "...". Four or more periods is padding / truncation.
+# "..." is a normal ellipsis. Four or more periods is the padding in the DB rows.
 TRUNCATION_DOTS_RE = re.compile(r"\.{4,}")
 
-# News dump format built in ai_summary_prompt_inputs:
+# Matches the news dump format your code builds:
 #   1) <title>
 #   Summary: <body>
 NEWS_DUMP_RE = re.compile(
@@ -32,32 +47,17 @@ NEWS_DUMP_RE = re.compile(
     re.MULTILINE,
 )
 
-# Second-level bullet used as a news dump wrapper in observed outputs.
 PI_NUMBERED_NEWS_RE = re.compile(r"\nπ\s*\n\s*\d+\)\s")
 
-MAX_NEWS_ITEMS = 8
-MAX_NEWS_SUMMARY_CHARS = 500
-MAX_NEWS_DUMP_CHARS = 8000
 
-
-def strip_truncation_dots(text: str) -> str:
-    """
-    Replace 4+ consecutive periods with a single period.
-
-    Observed outputs look like:
-      "...weak manufacturing demand.............................................."
-
-    The real sentence period is swallowed into that run. Replacing the run
-    with one period restores a normal sentence ending and does not touch
-    a normal three-dot ellipsis.
-    """
+def strip_truncation_dots(text):
     if not text:
         return text
+    # The sentence period is part of the run ("demand...."). Keep one period.
     return TRUNCATION_DOTS_RE.sub(".", text)
 
 
-def strip_leaked_news(text: str) -> str:
-    """Keep analysis only; drop news articles copied into the summary."""
+def strip_leaked_news(text):
     if not text:
         return text
 
@@ -75,79 +75,12 @@ def strip_leaked_news(text: str) -> str:
     return text.rstrip()
 
 
-def sanitize_forecast_summary(text: Optional[str]) -> str:
-    """Clean a summary for DB save, prompt input, or API output."""
+def sanitize_forecast_summary(text):
     if not text:
-        return ""
+        return text or ""
 
     cleaned = strip_leaked_news(text)
     cleaned = strip_truncation_dots(cleaned)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
-
-
-def summary_has_truncation_padding(text: Optional[str]) -> bool:
-    if not text:
-        return False
-    return bool(TRUNCATION_DOTS_RE.search(text))
-
-
-def summary_contains_leaked_news(text: Optional[str]) -> bool:
-    if not text:
-        return False
-    return bool(PI_NUMBERED_NEWS_RE.search(text) or NEWS_DUMP_RE.search(text))
-
-
-def is_incomplete_openai_response(response) -> bool:
-    status = getattr(response, "status", None)
-    if status == "incomplete":
-        return True
-    details = getattr(response, "incomplete_details", None)
-    if details:
-        return True
-    return False
-
-
-def incomplete_reason(response) -> str:
-    details = getattr(response, "incomplete_details", None)
-    if details is None:
-        return ""
-    reason = getattr(details, "reason", None)
-    if reason:
-        return str(reason)
-    if isinstance(details, dict):
-        return str(details.get("reason") or details)
-    return str(details)
-
-
-def format_news_articles(unique_news):
-    """
-    Build the news dump string with a hard size cap.
-
-    Full article bodies in the prompt are what blow up context and push the
-    summary model into truncated output.
-    """
-    if not unique_news:
-        return ""
-
-    parts = []
-    total = 0
-    for index, news in enumerate(unique_news[:MAX_NEWS_ITEMS], start=1):
-        title = " ".join(str(news.get("title") or "").split())
-        summary = " ".join(str(news.get("summary") or "").split())
-        date = str(news.get("date") or "").strip()
-        if len(summary) > MAX_NEWS_SUMMARY_CHARS:
-            summary = summary[:MAX_NEWS_SUMMARY_CHARS].rsplit(" ", 1)[0]
-
-        block = (
-            f"{index}) {title}\n"
-            f"Summary: {summary}\n"
-            f"Date: {date}\n"
-        )
-        if total + len(block) > MAX_NEWS_DUMP_CHARS:
-            break
-        parts.append(block)
-        total += len(block)
-
-    return "\n".join(parts)
